@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">StampCam</string>
+    <string name="mode_photo">PHOTO</string>
+    <string name="mode_video">VIDEO</string>
+    <string name="settings_title">Camera &amp; Stamp Settings</string>
+    <string name="permission_rationale">Camera, Microphone, and Location permissions are required to record stamped video and photos.</string>
+</resources>
