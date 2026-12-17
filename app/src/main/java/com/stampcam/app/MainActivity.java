@@ -8,6 +8,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Matrix;
+import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureRequest;
 import android.media.MediaFormat;
@@ -21,12 +22,15 @@ import android.os.Looper;
 import android.provider.MediaStore;
 import android.util.Log;
 import android.util.Range;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.Surface;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -37,17 +41,22 @@ import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.camera.camera2.interop.Camera2CameraControl;
+import androidx.camera.camera2.interop.Camera2CameraInfo;
 import androidx.camera.camera2.interop.CaptureRequestOptions;
 import androidx.camera.core.Camera;
 import androidx.camera.core.CameraEffect;
 import androidx.camera.core.CameraSelector;
 import androidx.camera.core.DynamicRange;
+import androidx.camera.core.FocusMeteringAction;
 import androidx.camera.core.ImageCapture;
 import androidx.camera.core.ImageCaptureException;
 import androidx.camera.core.ImageProxy;
+import androidx.camera.core.MeteringPoint;
+import androidx.camera.core.MeteringPointFactory;
 import androidx.camera.core.Preview;
 import androidx.camera.core.UseCaseGroup;
 import androidx.camera.core.ViewPort;
+import androidx.camera.core.ZoomState;
 import androidx.camera.effects.OverlayEffect;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.video.FallbackStrategy;
@@ -85,21 +94,31 @@ import java.util.Locale;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends AppCompatActivity {
 
     private static final String TAG = "StampCam";
 
     private PreviewView previewView;
+    private View focusIndicator;
     private TextView tvSpecBadge;
     private TextView tvTimerBadge;
     private TextView tvRecordingTimer;
     private TextView tvModePhoto;
     private TextView tvModeVideo;
+    private TextView btnQuickFocus;
     private View btnShutter;
     private LinearLayout countdownOverlay;
     private TextView tvCountdownNumber;
     private FragmentContainerView settingsFragmentContainer;
+
+    // Zoom & Manual Focus UI
+    private SeekBar seekZoom;
+    private TextView tvZoomLevel;
+    private LinearLayout manualFocusBar;
+    private SeekBar seekManualFocus;
+    private TextView tvManualFocusValue;
 
     private CameraSettings settings;
     private LocationHelper locationHelper;
@@ -112,6 +131,14 @@ public class MainActivity extends AppCompatActivity {
     private VideoCapture<Recorder> videoCapture;
     private OverlayEffect overlayEffect;
     private Recording activeRecording;
+
+    private ScaleGestureDetector scaleGestureDetector;
+    private boolean isDraggingZoomSeekBar = false;
+    private float minZoomRatio = 1.0f;
+    private float maxZoomRatio = 1.0f;
+    private float currentZoomRatio = 1.0f;
+    private float maxManualFocusDistance = 0.0f;
+    private float manualFocusDistance = 0.0f;
 
     private boolean isVideoMode = true;
     private boolean isSettingsOpen = false;
@@ -161,6 +188,7 @@ public class MainActivity extends AppCompatActivity {
         locationHelper = new LocationHelper(this);
 
         bindViews();
+        setupTouchToZoomAndFocus();
         applyOrientationPreference();
         updateHud();
 
@@ -208,15 +236,26 @@ public class MainActivity extends AppCompatActivity {
 
     private void bindViews() {
         previewView = findViewById(R.id.previewView);
+        focusIndicator = findViewById(R.id.focusIndicator);
         tvSpecBadge = findViewById(R.id.tvSpecBadge);
         tvTimerBadge = findViewById(R.id.tvTimerBadge);
         tvRecordingTimer = findViewById(R.id.tvRecordingTimer);
         tvModePhoto = findViewById(R.id.tvModePhoto);
         tvModeVideo = findViewById(R.id.tvModeVideo);
+        btnQuickFocus = findViewById(R.id.btnQuickFocus);
         btnShutter = findViewById(R.id.btnShutter);
         countdownOverlay = findViewById(R.id.countdownOverlay);
         tvCountdownNumber = findViewById(R.id.tvCountdownNumber);
         settingsFragmentContainer = findViewById(R.id.settingsFragmentContainer);
+
+        seekZoom = findViewById(R.id.seekZoom);
+        tvZoomLevel = findViewById(R.id.tvZoomLevel);
+        TextView btnZoomOut = findViewById(R.id.btnZoomOut);
+        TextView btnZoomIn = findViewById(R.id.btnZoomIn);
+
+        manualFocusBar = findViewById(R.id.manualFocusBar);
+        seekManualFocus = findViewById(R.id.seekManualFocus);
+        tvManualFocusValue = findViewById(R.id.tvManualFocusValue);
 
         LinearLayout btnQuickTimer = findViewById(R.id.btnQuickTimer);
         ImageButton btnSettings = findViewById(R.id.btnSettings);
@@ -239,6 +278,8 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
+        btnQuickFocus.setOnClickListener(v -> showAutoFocusDialog());
+
         btnQuickTimer.setOnClickListener(v -> {
             if (activeRecording != null || activeCountdown != null) return;
             if (settings.timerSeconds == 0) settings.timerSeconds = 3;
@@ -247,6 +288,49 @@ public class MainActivity extends AppCompatActivity {
             else settings.timerSeconds = 0;
             settings.save(this);
             updateHud();
+        });
+
+        btnZoomOut.setOnClickListener(v -> stepZoom(-0.5f));
+        btnZoomIn.setOnClickListener(v -> stepZoom(0.5f));
+        tvZoomLevel.setOnClickListener(v -> setZoomRatioSafe(1.0f));
+
+        seekZoom.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser && boundCamera != null) {
+                    float linearZoom = progress / 100f;
+                    boundCamera.getCameraControl().setLinearZoom(linearZoom);
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+                isDraggingZoomSeekBar = true;
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                isDraggingZoomSeekBar = false;
+            }
+        });
+
+        seekManualFocus.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser && maxManualFocusDistance > 0f) {
+                    manualFocusDistance = (progress / 100f) * maxManualFocusDistance;
+                    tvManualFocusValue.setText(String.format(Locale.US, "%.1fD", manualFocusDistance));
+                    applyCamera2Controls();
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+            }
         });
 
         btnSettings.setOnClickListener(v -> openSettingsFragment());
@@ -266,6 +350,153 @@ public class MainActivity extends AppCompatActivity {
         btnCancelCountdown.setOnClickListener(v -> cancelCountdown());
         btnShutter.setOnClickListener(v -> onShutterPressed());
         updateModeUi();
+        updateFocusUi();
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private void setupTouchToZoomAndFocus() {
+        scaleGestureDetector = new ScaleGestureDetector(this,
+                new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                    @Override
+                    public boolean onScale(@NonNull ScaleGestureDetector detector) {
+                        if (boundCamera == null) return false;
+                        float nextZoom = currentZoomRatio * detector.getScaleFactor();
+                        setZoomRatioSafe(nextZoom);
+                        return true;
+                    }
+                });
+
+        previewView.setOnTouchListener((v, event) -> {
+            scaleGestureDetector.onTouchEvent(event);
+
+            if (event.getAction() == MotionEvent.ACTION_UP && !scaleGestureDetector.isInProgress()) {
+                triggerTapToFocus(event.getX(), event.getY());
+            }
+            return true;
+        });
+    }
+
+    private void triggerTapToFocus(float x, float y) {
+        if (boundCamera == null) return;
+        if (settings.afMode == CameraMetadata.CONTROL_AF_MODE_OFF) {
+            Toast.makeText(this, "Manual focus active (use MF slider)", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        MeteringPointFactory factory = previewView.getMeteringPointFactory();
+        MeteringPoint point = factory.createPoint(x, y);
+        FocusMeteringAction action = new FocusMeteringAction.Builder(
+                point,
+                FocusMeteringAction.FLAG_AF | FocusMeteringAction.FLAG_AE
+        ).setAutoCancelDuration(3, TimeUnit.SECONDS).build();
+
+        boundCamera.getCameraControl().startFocusAndMetering(action);
+        showFocusIndicatorAt(x, y);
+    }
+
+    private void showFocusIndicatorAt(float x, float y) {
+        float halfSize = focusIndicator.getWidth() > 0
+                ? focusIndicator.getWidth() / 2f
+                : 32f * getResources().getDisplayMetrics().density;
+
+        focusIndicator.setX(previewView.getX() + x - halfSize);
+        focusIndicator.setY(previewView.getY() + y - halfSize);
+        focusIndicator.setScaleX(1.3f);
+        focusIndicator.setScaleY(1.3f);
+        focusIndicator.setAlpha(1f);
+        focusIndicator.setVisibility(View.VISIBLE);
+
+        focusIndicator.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(180)
+                .withEndAction(() -> focusIndicator.animate()
+                        .alpha(0f)
+                        .setStartDelay(650)
+                        .setDuration(250)
+                        .withEndAction(() -> focusIndicator.setVisibility(View.GONE))
+                        .start())
+                .start();
+    }
+
+    private void observeZoomState() {
+        if (boundCamera == null) return;
+        boundCamera.getCameraInfo().getZoomState().observe(this, this::onZoomStateChanged);
+    }
+
+    private void onZoomStateChanged(ZoomState zoomState) {
+        if (zoomState == null) return;
+        minZoomRatio = zoomState.getMinZoomRatio();
+        maxZoomRatio = zoomState.getMaxZoomRatio();
+        currentZoomRatio = zoomState.getZoomRatio();
+
+        tvZoomLevel.setText(String.format(Locale.US, "%.1fx", currentZoomRatio));
+        if (!isDraggingZoomSeekBar) {
+            seekZoom.setProgress(Math.round(zoomState.getLinearZoom() * 100f));
+        }
+    }
+
+    private void stepZoom(float delta) {
+        if (boundCamera == null) return;
+        setZoomRatioSafe(currentZoomRatio + delta);
+    }
+
+    private void setZoomRatioSafe(float targetRatio) {
+        if (boundCamera == null) return;
+        float clamped = Math.max(minZoomRatio, Math.min(maxZoomRatio, targetRatio));
+        boundCamera.getCameraControl().setZoomRatio(clamped);
+    }
+
+    @SuppressLint("UnsafeOptInUsageError")
+    private void queryManualFocusCapabilities() {
+        maxManualFocusDistance = 0.0f;
+        if (boundCamera == null) return;
+        try {
+            Float minFocusDist = Camera2CameraInfo.from(boundCamera.getCameraInfo())
+                    .getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+            if (minFocusDist != null && minFocusDist > 0f) {
+                maxManualFocusDistance = minFocusDist;
+                manualFocusDistance = Math.min(manualFocusDistance, maxManualFocusDistance);
+                int progress = Math.round((manualFocusDistance / maxManualFocusDistance) * 100f);
+                seekManualFocus.setProgress(progress);
+                tvManualFocusValue.setText(String.format(Locale.US, "%.1fD", manualFocusDistance));
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Unable to read minimum focus distance", e);
+        }
+        updateFocusUi();
+    }
+
+    private void updateFocusUi() {
+        String shortLabel;
+        switch (settings.afMode) {
+            case CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO:
+                shortLabel = "AF-C (Vid)";
+                break;
+            case CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE:
+                shortLabel = "AF-C (Pic)";
+                break;
+            case CameraMetadata.CONTROL_AF_MODE_AUTO:
+                shortLabel = "AF-S";
+                break;
+            case CameraMetadata.CONTROL_AF_MODE_MACRO:
+                shortLabel = "Macro";
+                break;
+            case CameraMetadata.CONTROL_AF_MODE_EDOF:
+                shortLabel = "EDOF";
+                break;
+            case CameraMetadata.CONTROL_AF_MODE_OFF:
+                shortLabel = "MF";
+                break;
+            default:
+                shortLabel = "AF";
+                break;
+        }
+        btnQuickFocus.setText(shortLabel);
+
+        boolean showMf = settings.afMode == CameraMetadata.CONTROL_AF_MODE_OFF
+                && maxManualFocusDistance > 0f;
+        manualFocusBar.setVisibility(showMf ? View.VISIBLE : View.GONE);
     }
 
     private void openSettingsFragment() {
@@ -275,7 +506,6 @@ public class MainActivity extends AppCompatActivity {
         }
         if (isSettingsOpen) return;
 
-        // Unbind camera while SettingsFragment is open so UI inflation & scrolling have zero lag
         if (cameraProvider != null) {
             cameraProvider.unbindAll();
         }
@@ -290,6 +520,7 @@ public class MainActivity extends AppCompatActivity {
                         stampRenderer.invalidateCache();
                         applyOrientationPreference();
                         updateHud();
+                        updateFocusUi();
                         closeSettingsFragment(true);
                     }
 
@@ -319,7 +550,7 @@ public class MainActivity extends AppCompatActivity {
     private void showMoreOptionsMenu(View anchor) {
         PopupMenu popup = new PopupMenu(this, anchor);
         popup.getMenu().add(0, 1, 1, "Flashlight Mode (" + settings.flashMode.label + ")");
-        popup.getMenu().add(0, 2, 2, "Auto Focus Mode");
+        popup.getMenu().add(0, 2, 2, "Focus Mode (" + btnQuickFocus.getText() + ")");
         popup.getMenu().add(0, 3, 3, "Photo Mode (" + settings.photoMode.label + ")");
         popup.getMenu().add(0, 4, 4, "White Balance");
         popup.getMenu().add(0, 5, 5, "Scene Mode");
@@ -359,7 +590,12 @@ public class MainActivity extends AppCompatActivity {
 
     private void showAutoFocusDialog() {
         final String[] labels = {
-                "Continuous Video", "Continuous Picture", "Auto", "Macro", "EDOF", "Off (Manual)"
+                "Continuous Video (AF-C)",
+                "Continuous Picture (AF-C)",
+                "Single Auto (AF-S)",
+                "Macro (Close-up)",
+                "EDOF (Extended Depth)",
+                "Manual Focus (MF)"
         };
         final int[] values = {
                 CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
@@ -374,11 +610,16 @@ public class MainActivity extends AppCompatActivity {
             if (values[i] == settings.afMode) { checked = i; break; }
         }
         new AlertDialog.Builder(this)
-                .setTitle("Auto Focus Mode")
+                .setTitle("Focus Mode")
                 .setSingleChoiceItems(labels, checked, (d, which) -> {
                     settings.afMode = values[which];
                     settings.save(this);
+                    updateFocusUi();
                     applyCamera2Controls();
+                    if (settings.afMode == CameraMetadata.CONTROL_AF_MODE_OFF
+                            && maxManualFocusDistance <= 0f) {
+                        Toast.makeText(this, "Manual focus slider not supported on this lens.", Toast.LENGTH_SHORT).show();
+                    }
                     d.dismiss();
                 })
                 .setNegativeButton("Cancel", null)
@@ -502,6 +743,10 @@ public class MainActivity extends AppCompatActivity {
         CaptureRequestOptions.Builder builder = new CaptureRequestOptions.Builder()
                 .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, settings.afMode)
                 .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, settings.awbMode);
+
+        if (settings.afMode == CameraMetadata.CONTROL_AF_MODE_OFF && maxManualFocusDistance > 0f) {
+            builder.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, manualFocusDistance);
+        }
 
         if (settings.photoMode == CameraSettings.PhotoModeOption.HDR) {
             builder.setCaptureRequestOption(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_USE_SCENE_MODE);
@@ -681,6 +926,8 @@ public class MainActivity extends AppCompatActivity {
             bindFallbackUseCases(cameraSelector, rotation, qualitySelector);
         }
 
+        observeZoomState();
+        queryManualFocusCapabilities();
         applyFlashAndTorch();
         applyCamera2Controls();
     }
@@ -953,4 +1200,3 @@ public class MainActivity extends AppCompatActivity {
         ioExecutor.shutdown();
     }
 }
-

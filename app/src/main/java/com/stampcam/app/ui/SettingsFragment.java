@@ -8,9 +8,11 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.appcompat.app.AlertDialog;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -70,6 +72,7 @@ public class SettingsFragment extends Fragment {
             return windowInsets;
         });
 
+        MaterialButton btnResetDefaults = view.findViewById(R.id.btnResetDefaults);
         MaterialButton btnBack = view.findViewById(R.id.btnBackSettings);
         MaterialButton btnApply = view.findViewById(R.id.btnApplySettings);
 
@@ -223,6 +226,23 @@ public class SettingsFragment extends Fragment {
         switchStampBg.setOnCheckedChangeListener((btn, isChecked) -> sliderBgAlpha.setEnabled(isChecked));
         sliderBgAlpha.addOnChangeListener((slider, value, fromUser) ->
                 tvBgAlphaLabel.setText(String.format("Background Opacity: %d%%", (int) value)));
+
+        btnResetDefaults.setOnClickListener(v ->
+                new AlertDialog.Builder(requireContext())
+                        .setTitle("Restore Defaults")
+                        .setMessage("Reset all camera, focus, flash, timer, and stamp settings to their default values?")
+                        .setPositiveButton("Reset", (dialog, which) -> {
+                            CameraSettings defaults = new CameraSettings();
+                            defaults.save(requireContext());
+                            settings = defaults;
+                            Toast.makeText(requireContext(), "All settings restored to default", Toast.LENGTH_SHORT).show();
+                            if (listener != null) {
+                                listener.onSettingsSaved(settings, true);
+                            }
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .show()
+        );
 
         btnBack.setOnClickListener(v -> {
             if (listener != null) {

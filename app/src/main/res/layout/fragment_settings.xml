@@ -693,6 +693,16 @@
                 android:valueFrom="0.0"
                 android:valueTo="100.0" />
 
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnResetDefaults"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="20dp"
+                android:text="Restore All to Default"
+                android:textColor="@color/record_red"
+                app:strokeColor="@color/record_red" />
+
             <Space
                 android:layout_width="match_parent"
                 android:layout_height="24dp" />
